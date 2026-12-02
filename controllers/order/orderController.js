@@ -333,7 +333,22 @@ exports.insert = async (req, res, next) => {
       const items = order.item
       const calWeights = []
       const calCosts = []
+      transaction = null
       try {
+        // A new order whose CO number is already in OOHEAD was imported by an
+        // earlier run. Re-inserting it fails with a duplicate-key "Validation
+        // error"; report it as already there so the caller can mark it done.
+        if (Hcase === 1 && orderNo) {
+          const existing = await Order.findOne({
+            attributes: ['orderNo'],
+            where: { orderNo: orderNo, coNo: orderJson[0].HEAD.OACONO }
+          })
+          if (existing) {
+            responses.push({ orderNo: orderNo, status: 'Already Exists' })
+            continue
+          }
+        }
+
         transaction = await sequelize.transaction()
         for (let item of items) {
           const itemFactor = await fetchItemFactor(item.itemCode, item.unit)
@@ -704,8 +719,11 @@ exports.insert = async (req, res, next) => {
           status: Hcase === 1 ? 'Order Created' : 'Order Updated'
         })
       } catch (orderError) {
-        // Rollback for this particular order, log the error
-        await transaction.rollback()
+        // Rollback for this particular order, log the error.
+        // rollback() throws if the transaction was never opened or MSSQL already
+        // aborted it (e.g. after a timeout); letting that escape skips the
+        // response and leaves the client waiting forever (Express 4).
+        await safeRollback(transaction)
         failedOrders.push({
           orderNo: orderNo,
           error: orderError.message
@@ -724,12 +742,21 @@ exports.insert = async (req, res, next) => {
       failedOrders: failedOrders
     })
   } catch (error) {
-    if (transaction) await transaction.rollback();
+    await safeRollback(transaction)
     next(error)
   }
 }
 
-exports.deleted = async (req, res, next) => {
+async function safeRollback (transaction) {
+  if (!transaction || transaction.finished) return
+  try {
+    await transaction.rollback()
+  } catch (rollbackError) {
+    console.error('[order insert] rollback failed:', rollbackError.message)
+  }
+}
+
+exports.deleted =async (req, res, next) => {
   try {
     const { orderNo, coNo } = req.body
     const items = req.body.item
